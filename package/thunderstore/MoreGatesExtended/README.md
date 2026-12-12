@@ -5,6 +5,10 @@ Some pieces are disabled in the build menu by default because they duplicate van
 
 You can change the tool used to build the pieces. MoreGates pieces use vanilla piece categories and Valheim's native Hammer usage tags. Doors, windows, gates and drawbridges appear under the standard Doors and Windows tag; no separate MoreGates category is registered.
 
+## Drawbridges
+
+`Invert drawbridge states` in General is enabled by default. It corrects the open and closed states of both drawbridges for automatic door mods that read Valheim's door state. Changing this setting also reverses the position of existing drawbridges. Disable it to restore the original behavior.
+
 ## Recipes are configurable
 
 It isn't done in a handy way. But it works.
@@ -46,7 +50,7 @@ Or [Official BepInEx Configuration Manager](https://valheim.thunderstore.io/pack
 
 ## Server configuration
 
-Install the mod and its dependencies on the server and all clients. Jotunn synchronizes the build tool, disabled pieces and recipes from the server; only server administrators can edit these settings during a multiplayer session. Changes are reapplied after piece registration, initial or subsequent synchronization, and local configuration changes. Local values are restored after disconnecting and used when entering a local game. Logging remains local and is not synchronized. Invalid custom recipes fall back to the default recipe for the affected piece.
+Install the mod and its dependencies on the server and all clients. Jotunn synchronizes the build tool, drawbridge state setting, disabled pieces and recipes from the server; only server administrators can edit these settings during a multiplayer session. Changes are reapplied after piece registration, initial or subsequent synchronization, and local configuration changes. Changes to the server's configuration file are reloaded automatically and synchronized to connected clients. Local values are restored after disconnecting and used when entering a local game. Logging remains local and is not synchronized. Invalid custom recipes fall back to the default recipe for the affected piece.
 
 ## Dependencies
 
