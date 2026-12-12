@@ -36,6 +36,7 @@ namespace MoreGatesExtended
         internal static MoreGatesExtended instance;
 
         internal static ConfigEntry<bool> loggingEnabled;
+        internal static ConfigEntry<bool> invertDrawbridgeStates;
         internal static ConfigEntry<string> buildTool;
 
         internal static ConfigEntry<string> disabledPieces;
@@ -48,6 +49,13 @@ namespace MoreGatesExtended
         private static readonly Dictionary<string, RegisteredPiece> registeredPieces = new Dictionary<string, RegisteredPiece>(StringComparer.OrdinalIgnoreCase);
         private static bool configurationUpdatePending;
         private static ObjectDB registeredObjectDB;
+        private static bool drawbridgeStatesInverted;
+
+        private const float ConfigReloadDelay = 0.25f;
+        private const int MaxConfigReloadAttempts = 3;
+        private FileSystemWatcher configWatcher;
+        private float configReloadAfter = float.PositiveInfinity;
+        private int configReloadAttempts;
 
         private sealed class RegisteredPiece
         {
@@ -73,12 +81,16 @@ namespace MoreGatesExtended
             SynchronizationManager.OnConfigurationSynchronized += OnConfigurationSynchronized;
             RegisterPrefabs();
             RequestConfigurationUpdate();
+            SetupConfigWatcher();
         }
 
         private void OnDestroy()
         {
+            configWatcher?.Dispose();
+            configWatcher = null;
             PieceManager.OnPiecesRegistered -= OnPiecesRegistered;
             SynchronizationManager.OnConfigurationSynchronized -= OnConfigurationSynchronized;
+            invertDrawbridgeStates.SettingChanged -= OnConfigurationChanged;
             buildTool.SettingChanged -= OnConfigurationChanged;
             disabledPieces.SettingChanged -= OnConfigurationChanged;
             customRecipes.SettingChanged -= OnConfigurationChanged;
@@ -99,11 +111,14 @@ namespace MoreGatesExtended
         internal void ConfigInit()
         {
             loggingEnabled = config("General", "Logging enabled", defaultValue: false, "Enable logging. [Not Synced with Server]", false);
+            invertDrawbridgeStates = config("General", "Invert drawbridge states", defaultValue: true, "Correct the open and closed states of both drawbridges for automatic door mods. Changing this setting also reverses the position of existing drawbridges.");
+            drawbridgeStatesInverted = invertDrawbridgeStates.Value;
             buildTool = config("General", "Tool", defaultValue: "Hammer", "Identifier of tool to place new objects. This is what is set in PieceTable property of PieceConfig. Changes are applied after configuration synchronization.");
             disabledPieces = config("Pieces", "Disabled pieces", defaultValue: "h_logshort26,h_logshort45,corewood_stack", "Prefab names comma separated case insensitive. Pieces in this list are hidden from the build menu; existing structures remain loadable. Changes are applied after configuration synchronization.");
             customRecipes = config("Pieces", "Custom recipes", defaultValue: "h_drawbridge02:Wood:55:Bronze:8:Chain:4", "Custom pieces recipies, comma separated, starts with prefab name then requirement:amount. " +
                                                                                                                         "\nDefault value is given for example. Changes are applied after configuration synchronization.");
 
+            invertDrawbridgeStates.SettingChanged += OnConfigurationChanged;
             buildTool.SettingChanged += OnConfigurationChanged;
             disabledPieces.SettingChanged += OnConfigurationChanged;
             customRecipes.SettingChanged += OnConfigurationChanged;
@@ -177,14 +192,135 @@ namespace MoreGatesExtended
             RequestConfigurationUpdate();
         }
 
+        private void SetupConfigWatcher()
+        {
+            try
+            {
+                configWatcher = new FileSystemWatcher(Path.GetDirectoryName(Config.ConfigFilePath), Path.GetFileName(Config.ConfigFilePath))
+                {
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+                    SynchronizingObject = ThreadingHelper.SynchronizingObject
+                };
+                configWatcher.Changed += OnConfigFileChanged;
+                configWatcher.Created += OnConfigFileChanged;
+                configWatcher.Renamed += OnConfigFileChanged;
+                configWatcher.Error += OnConfigWatcherError;
+                configWatcher.EnableRaisingEvents = true;
+            }
+            catch (Exception exception)
+            {
+                configWatcher?.Dispose();
+                configWatcher = null;
+                Logger.LogWarning($"Could not watch the configuration file: {exception.Message}");
+            }
+        }
+
+        private void OnConfigFileChanged(object sender, FileSystemEventArgs args)
+        {
+            if (ReferenceEquals(sender, configWatcher))
+                QueueConfigReload();
+        }
+
+        private void OnConfigWatcherError(object sender, ErrorEventArgs args)
+        {
+            if (!ReferenceEquals(sender, configWatcher))
+                return;
+
+            Logger.LogWarning($"Configuration file watcher error: {args.GetException()?.Message}");
+            QueueConfigReload();
+        }
+
+        private void QueueConfigReload()
+        {
+            configReloadAttempts = 0;
+            configReloadAfter = Time.realtimeSinceStartup + ConfigReloadDelay;
+        }
+
+        private void ReloadConfigIfNeeded()
+        {
+            if (float.IsPositiveInfinity(configReloadAfter) || Time.realtimeSinceStartup < configReloadAfter)
+                return;
+
+            configReloadAfter = float.PositiveInfinity;
+            // Jotunn owns synchronized settings on connected clients.
+            if (ZNet.instance != null && !ZNet.instance.IsServer())
+                return;
+
+            bool saveOnConfigSet = Config.SaveOnConfigSet;
+            try
+            {
+                // Reload the complete file without writing it back for each changed entry.
+                Config.SaveOnConfigSet = false;
+                Config.Reload();
+                // Jotunn sends changed server settings through its ConfigReloaded handler.
+            }
+            catch (Exception exception)
+            {
+                if ((exception is IOException || exception is UnauthorizedAccessException) &&
+                    ++configReloadAttempts < MaxConfigReloadAttempts)
+                    configReloadAfter = Time.realtimeSinceStartup + ConfigReloadDelay;
+                else
+                    Logger.LogWarning($"Could not reload the configuration file: {exception.Message}");
+            }
+            finally
+            {
+                Config.SaveOnConfigSet = saveOnConfigSet;
+            }
+        }
+
         private void Update()
         {
-            if (!configurationUpdatePending || registeredObjectDB == null || registeredObjectDB != ObjectDB.instance ||
+            ReloadConfigIfNeeded();
+            if (!configurationUpdatePending)
+                return;
+
+            ApplyDrawbridgeConfiguration();
+
+            if (registeredObjectDB == null || registeredObjectDB != ObjectDB.instance ||
                 ObjectDB.instance.m_items.Count == 0)
                 return;
 
             configurationUpdatePending = false;
             ApplyPieceConfiguration();
+        }
+
+        private static bool IsDrawbridge(string name) => name == "h_drawbridge01" || name == "h_drawbridge02";
+
+        private static void ApplyDrawbridgeConfiguration()
+        {
+            if (drawbridgeStatesInverted == invertDrawbridgeStates.Value)
+                return;
+
+            drawbridgeStatesInverted = invertDrawbridgeStates.Value;
+            if (ZNetScene.instance == null)
+                return;
+
+            // Reapply existing instances once: a config change does not change their ZDO revision.
+            foreach (Door door in UnityEngine.Object.FindObjectsOfType<Door>())
+            {
+                string name = Utils.GetPrefabName(door.gameObject);
+                if (!IsDrawbridge(name) || door.m_nview == null || !door.m_nview.IsValid())
+                    continue;
+
+                if (!drawbridgeStatesInverted)
+                    door.m_invertedOpenClosedText = registeredPieces[name].CustomPiece.PiecePrefab.GetComponent<Door>().m_invertedOpenClosedText;
+
+                door.SetState(door.m_nview.GetZDO().GetInt(ZDOVars.s_state));
+            }
+        }
+
+        [HarmonyPatch(typeof(Door), nameof(Door.SetState))]
+        private static class Door_SetState_Drawbridge
+        {
+            private static void Prefix(Door __instance, ref int state)
+            {
+                if (!drawbridgeStatesInverted || !IsDrawbridge(Utils.GetPrefabName(__instance.gameObject)))
+                    return;
+
+                // Keep the vanilla ZDO/RPC state convention. Only the legacy drawbridge animation mapping is reversed.
+                __instance.m_invertedOpenClosedText = false;
+                state = state == 0 ? 1 : 0;
+            }
         }
 
         [HarmonyPatch(typeof(AudioMan), nameof(AudioMan.Awake))]
@@ -496,7 +632,11 @@ namespace MoreGatesExtended
             }
 
             if (Player.m_localPlayer != null)
+            {
+                // Re-enabled pieces or changed requirements can unlock previously unknown recipes.
+                Player.m_localPlayer.UpdateKnownRecipesList();
                 Player.m_localPlayer.UpdateAvailablePiecesList();
+            }
         }
 
         private static Piece.UsageTagFlags GetUsageTags(string name)
